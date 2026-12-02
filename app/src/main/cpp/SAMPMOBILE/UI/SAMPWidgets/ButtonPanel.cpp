@@ -24,21 +24,23 @@
 #include "../../Settings.h"
 #include "../../Java/Java.h"
 
+#include <cfloat>
 #include <cstring>
 
 /* ButtonPanel */
 
 
 /* Minimal quick-key row under the radar, in 640x480 design space,
- * scaled to the display in performLayout(). Only three buttons remain:
- * ">>" opens the chat keyboard, ESC dismisses the top modal, TAB
- * toggles the scoreboard. The old three-row key grid anchored to the
+ * scaled to the display in performLayout(). Collapsed it shows only
+ * ">>" ESC TAB; ">>" expands it to the full row
+ * "<<" ESC TAB ALT SPC F G Y H N 2 F8, "<<" collapses it again.
+ * Buttons keep their natural (caption) widths, laid out left to
+ * right in one row. The old three-row key grid anchored to the
  * bottom-center is gone. */
-static constexpr float kPanelPosX  = 5.0f;
-static constexpr float kPanelPosY  = 150.0f;
-static constexpr float kCellWidth  = 33.0f;
-static constexpr float kRowHeight  = 36.0f;
-static constexpr float kGap        = 4.0f;
+static constexpr float kPanelPosX = 5.0f;
+static constexpr float kPanelPosY = 150.0f;
+static constexpr float kRowHeight = 36.0f;
+static constexpr float kGap       = 4.0f;
 
 ButtonPanel::ButtonPanel()
 {
@@ -49,18 +51,22 @@ ButtonPanel::ButtonPanel()
 	const float fontSize = UISettings::fontSize() / 2.2f;
 
 	m_open = new Button(">>", fontSize);
+	m_close = new Button("<<", fontSize);
 	m_esc = new Button("ESC", fontSize);
 	m_tab = new Button("TAB", fontSize);
+	m_alt = new Button("ALT", fontSize);
+	m_spc = new Button("SPC", fontSize);
+	m_f = new Button("F", fontSize);
+	m_g = new Button("G", fontSize);
+	m_y = new Button("Y", fontSize);
+	m_h = new Button("H", fontSize);
+	m_n = new Button("N", fontSize);
+	m_2 = new Button("2", fontSize);
+	m_f8 = new Button("F8", fontSize);
 
-	/* ">>" opens the chat keyboard - same path as the T/F6 hardware key */
-	m_open->setCallback([]() {
-		if (Settings::systemkeyboard()) {
-			if (g_java) g_java->showKeyboard(true);
-		}
-		else if (pUI && pUI->keyboard() && pUI->chat()) {
-			pUI->keyboard()->show(pUI->chat());
-		}
-	});
+	/* ">>" shows the extra keys, "<<" hides them again */
+	m_open->setCallback([this]() { setOpened(true); });
+	m_close->setCallback([this]() { setOpened(false); });
 
 	m_esc->setCallback([]() {
 		InputArbiter::dismissTopNativeModal();
@@ -78,13 +84,95 @@ ButtonPanel::ButtonPanel()
 		}
 	});
 
-	m_row = new Layout(Orientation::HORIZONTAL);
-	m_row->setPadding(0.0f);
-	m_row->addChild(m_open);
-	m_row->addChild(m_esc);
-	m_row->addChild(m_tab);
+	m_alt->setCallback([]() {
+		CPlayerPed* pLocal = pGame ? pGame->FindPlayerPed() : nullptr;
+		if (pLocal && pLocal->IsInVehicle()) {
+			LocalPlayerKeys.bKeys[ePadKeys::KEY_FIRE] = true;
+		}
+		else {
+			LocalPlayerKeys.bKeys[ePadKeys::KEY_WALK] = true;
+		}
+	});
 
-	addChild(m_row);
+	m_spc->setCallback([]() {
+		CPlayerPed* pLocal = pGame ? pGame->FindPlayerPed() : nullptr;
+		if (pLocal && pLocal->IsInVehicle()) {
+			LocalPlayerKeys.bKeys[ePadKeys::KEY_HANDBRAKE] = true;
+		}
+		else {
+			LocalPlayerKeys.bKeys[ePadKeys::KEY_SPRINT] = true;
+		}
+	});
+
+	m_f->setCallback([]() {
+		LocalPlayerKeys.bKeys[ePadKeys::KEY_SECONDARY_ATTACK] = true;
+	});
+
+	m_g->setCallback([]() {
+		if (pNetGame && pNetGame->GetPlayerPool() && pNetGame->GetPlayerPool()->GetLocalPlayer()) {
+			pNetGame->GetPlayerPool()->GetLocalPlayer()->EnterVehicleAsPassenger();
+		}
+	});
+
+	m_y->setCallback([]() {
+		LocalPlayerKeys.bKeys[ePadKeys::KEY_YES] = true;
+	});
+
+	m_h->setCallback([]() {
+		CPlayerPed* pLocal = pGame ? pGame->FindPlayerPed() : nullptr;
+		if (pLocal && pLocal->IsInVehicle() && !pLocal->IsAPassenger()) {
+			LocalPlayerKeys.bKeys[ePadKeys::KEY_CROUCH] = true;
+		}
+		else {
+			LocalPlayerKeys.bKeys[ePadKeys::KEY_CTRL_BACK] = true;
+		}
+	});
+
+	m_n->setCallback([]() {
+		LocalPlayerKeys.bKeys[ePadKeys::KEY_NO] = true;
+	});
+
+	m_2->setCallback([]() {
+		LocalPlayerKeys.bKeys[ePadKeys::KEY_SUBMISSION] = true;
+		if (pGame) {
+			CPlayerPed* pPed = pGame->FindPlayerPed();
+			if (pPed && pPed->IsInVehicle() && !pPed->IsAPassenger()) {
+				sa::CVehicle* pVeh = pPed->GetGtaVehicle();
+				if (pVeh && GetVehicleSubtype(pVeh) == VEHICLE_SUBTYPE_PLANE) {
+					RequestLocalPlaneGearToggle();
+				}
+			}
+		}
+	});
+
+	m_f8->setCallback([]() {
+		Hooks::requestScreenshot(-1);
+	});
+
+	/* row order: toggle first, then the always-visible keys, then the
+	 * extra keys that only show while expanded */
+	addChild(m_close);
+	addChild(m_open);
+	addChild(m_esc);
+	addChild(m_tab);
+	addChild(m_alt);
+	addChild(m_spc);
+	addChild(m_f);
+	addChild(m_g);
+	addChild(m_y);
+	addChild(m_h);
+	addChild(m_n);
+	addChild(m_2);
+	if (Settings::showScreenshotBtn()) {
+		addChild(m_f8);
+	}
+	else {
+		delete m_f8;
+		m_f8 = nullptr;
+	}
+
+	/* start collapsed: only ">>" ESC TAB */
+	setOpened(false);
 }
 
 void ButtonPanel::performLayout()
@@ -96,17 +184,56 @@ void ButtonPanel::performLayout()
 	const float sx = disp.x / 640.0f;
 	const float sy = disp.y / 480.0f;
 
-	const float rowW = (kCellWidth * 3.0f + kGap * 2.0f) * sx;
 	const float rowH = kRowHeight * sy;
 	const float gapX = kGap * sx;
 
-	setFixedSize(ImVec2(rowW, rowH));
+	/* lay out only the visible buttons, left to right, each at its
+	 * natural (caption) width and the common row height */
+	Button* buttons[] = {m_close, m_open, m_esc, m_tab,
+			m_alt, m_spc, m_f, m_g, m_y, m_h, m_n, m_2, m_f8};
+
+	float totalW = 0.0f;
+	for (Button* b : buttons) {
+		if (!b || !b->visible()) continue;
+		/* drop any fixed size from the previous layout pass so the
+		 * natural (caption) width is measured fresh */
+		b->setMinSize(ImVec2(0.0f, 0.0f));
+		b->setMaxSize(ImVec2(FLT_MAX, FLT_MAX));
+		b->performLayout();
+		b->setFixedSize(ImVec2(b->width(), rowH));
+		b->performLayout();
+		totalW += b->width() + gapX;
+	}
+	if (totalW > 0.0f) totalW -= gapX;
+
+	setFixedSize(ImVec2(totalW, rowH));
 	setPosition(ImVec2(kPanelPosX * sx, kPanelPosY * sy));
 
-	m_row->setSpacing(gapX);
-	m_row->setFixedSize(ImVec2(rowW, rowH));
-	m_row->setPosition(ImVec2(0.0f, 0.0f));
-	m_row->performLayout();
+	float x = 0.0f;
+	for (Button* b : buttons) {
+		if (!b || !b->visible()) continue;
+		b->setPosition(ImVec2(x, 0.0f));
+		x += b->width() + gapX;
+	}
+}
+
+void ButtonPanel::setOpened(bool opened)
+{
+	m_opened = opened;
+
+	m_open->setVisible(!opened);
+	m_close->setVisible(opened);
+	m_alt->setVisible(opened);
+	m_spc->setVisible(opened);
+	m_f->setVisible(opened);
+	m_g->setVisible(opened);
+	m_y->setVisible(opened);
+	m_h->setVisible(opened);
+	m_n->setVisible(opened);
+	m_2->setVisible(opened);
+	if (m_f8) m_f8->setVisible(opened);
+
+	performLayout();
 }
 
 void ButtonPanel::recomputeHeldAxes()

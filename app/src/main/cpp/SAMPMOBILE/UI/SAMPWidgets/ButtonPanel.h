@@ -22,6 +22,7 @@ public:
 
 private:
 	void recomputeHeldAxes();
+	void setOpened(bool opened);
 
 	/* keys currently held down on the panel; re-pinned every frame in
 	 * draw() so they survive GetKeys' per-read memset and engine hook
@@ -42,13 +43,24 @@ private:
 	bool m_hwDpadLeft = false;
 	bool m_hwDpadRight = false;
 
-	/* minimal quick-key row under the radar: ">>" opens the chat
-	 * keyboard, ESC dismisses the top modal, TAB toggles the
-	 * scoreboard. The old three-row key grid is gone. */
-	Layout* m_row;
+	/* Minimal quick-key row under the radar. Collapsed it shows only
+	 * ">>" ESC TAB; ">>" expands it to the full row
+	 * "<<" ESC TAB ALT SPC F G Y H N 2 F8, "<<" collapses it again.
+	 * The old three-row key grid is gone. */
+	bool m_opened = false;
 	Button* m_open;
+	Button* m_close;
 	Button* m_esc;
 	Button* m_tab;
+	Button* m_alt;
+	Button* m_spc;
+	Button* m_f;
+	Button* m_g;
+	Button* m_y;
+	Button* m_h;
+	Button* m_n;
+	Button* m_2;
+	Button* m_f8;
 
 public:
 	class PassengerButton : public Image {
