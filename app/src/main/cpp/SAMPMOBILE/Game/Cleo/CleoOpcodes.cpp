@@ -1466,11 +1466,11 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			g_fnCollectParams(&sc.thread, 1);
 			uint32_t rhs = g_scriptParams[0];
 			if (varPtr) {
-				if (opcode == 0x0B17) *varPtr &= rhs;
-				else if (opcode == 0x0B18) *varPtr |= rhs;
-				else if (opcode == 0x0B19) *varPtr ^= rhs;
-				else if (opcode == 0x0B1B) *varPtr = (rhs != 0) ? static_cast<uint32_t>(static_cast<int32_t>(*varPtr) % static_cast<int32_t>(rhs)) : 0;
-				else if (opcode == 0x0B1C) *varPtr >>= (rhs & 31u);
+				if (op == 0x0B17) *varPtr &= rhs;
+				else if (op == 0x0B18) *varPtr |= rhs;
+				else if (op == 0x0B19) *varPtr ^= rhs;
+				else if (op == 0x0B1B) *varPtr = (rhs != 0) ? static_cast<uint32_t>(static_cast<int32_t>(*varPtr) % static_cast<int32_t>(rhs)) : 0;
+				else if (op == 0x0B1C) *varPtr >>= (rhs & 31u);
 				else *varPtr <<= (rhs & 31u);
 			}
 			return true;
