@@ -190,6 +190,57 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			}
 			return true;
 		}
+		case 0x0A92: { // STREAM_CUSTOM_SCRIPT(filename, args... 0x00)
+			std::string filename;
+			if (!readStringParam(sc, filename)) {
+				setCond(false);
+				return true;
+			}
+			// Consume optional variadic script arguments up to the 0x00 terminator.
+			int guard = 0;
+			uint8_t* end = sc.code.data() + sc.code.size();
+			while (sc.thread.m_pPCPointer < end && *sc.thread.m_pPCPointer != 0 && guard < 32) {
+				uint8_t* prevIp = sc.thread.m_pPCPointer;
+				g_fnCollectParams(&sc.thread, 1);
+				if (sc.thread.m_pPCPointer == prevIp) break;
+				++guard;
+			}
+			if (sc.thread.m_pPCPointer < end && *sc.thread.m_pPCPointer == 0) {
+				sc.thread.m_pPCPointer++;
+			}
+			// Start the named script: reuse it if already loaded, else load it
+			// from the cleo folder now.
+			bool ok = false;
+			std::string base = filename;
+			size_t slash = base.find_last_of("/\\");
+			if (slash != std::string::npos) base = base.substr(slash + 1);
+			for (auto& other : g_scripts) {
+				if (toLowerAscii(other.fileName) == toLowerAscii(base)) {
+					startOrRestartScript(other, false, 0);
+					ok = true;
+					break;
+				}
+			}
+			if (!ok && !base.empty()) {
+				// The file may have been added after boot: queue it for loading
+				// in CleoEngine::process() — pushing into g_scripts here would
+				// reallocate the vector while `sc` (and the process loop) hold
+				// references into it.
+				std::string full = g_cleoDir + base;
+				struct stat st{};
+				if (stat(full.c_str(), &st) == 0 && !S_ISDIR(st.st_mode) &&
+				    st.st_size >= 2 && st.st_size <= 8 * 1024 * 1024) {
+					bool queued = false;
+					for (const auto& q : g_pendingStreamScripts) {
+						if (toLowerAscii(q) == toLowerAscii(base)) { queued = true; break; }
+					}
+					if (!queued) g_pendingStreamScripts.push_back(base);
+					ok = true;
+				}
+			}
+			setCond(ok);
+			return true;
+		}
 		case 0x004E: // END_THREAD
 		case 0x05DC: // END_CUSTOM_THREAD
 		case 0x0A93: { // TERMINATE_THIS_CUSTOM_SCRIPT
@@ -219,9 +270,19 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			if (outVar) *outVar = registerHandle(sym, 0, false);
 			return true;
 		}
-		case 0x0DD2: { // CONTEXT_CALL (32-bit only; safe no-op on 64-bit)
+		case 0x0DD2: { // CONTEXT_CALL (call with registers set by 0DD3)
 			g_fnCollectParams(&sc.thread, 1);
-			cleoLog("Script '%s': 0DD2 CONTEXT_CALL skipped (unsafe in dual-ABI/SA-MP)", sc.fileName.c_str());
+			if (void* p = resolveScriptAddr(g_scriptParams[0], false, nullptr)) {
+				CleoCallArg cargs[8]{};
+				for (int i = 0; i < 8; ++i) {
+					cargs[i].isFloat = false;
+					cargs[i].value = sc.context[i];
+				}
+				uint32_t floatRet = 0;
+				uintptr_t ret = cleoCallFunction(reinterpret_cast<uintptr_t>(p), cargs, 8, &floatRet);
+				sc.context[0] = static_cast<uint32_t>(ret);
+				(void)floatRet;
+			}
 			return true;
 		}
 		case 0x0DD3: { // CONTEXT_SET_REG
@@ -275,17 +336,30 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			uint32_t val = g_scriptParams[1];
 			uint32_t sz = std::min<uint32_t>(g_scriptParams[2], 4);
 			bool addBase = g_scriptParams[3] != 0;
-			// Only allow writing to CLEO-owned handles (protects libGTASA.so code on 64-bit)
-			auto it = g_ptrHandles.find(addr);
-			if (!addBase && it != g_ptrHandles.end() && it->second.ptr && sz <= it->second.size) {
-				memcpy(it->second.ptr, &val, sz);
-			}
+			bool vp = g_scriptParams[4] != 0;
+			if (sz == 0) return true;
+			cleoWriteMemory(addr, addBase, &val, sz, vp);
 			return true;
 		}
-		case 0x0DDA: { // SEARCH_MEM (safe stub returning 0)
+		case 0x0DDA: { // SEARCH_PATTERN(outVar, patternStr, matchIndex) — libcleo order: string then index
 			uint32_t* outVar = g_fnGetVarPtr(&sc.thread, 0);
-			g_fnCollectParams(&sc.thread, 2);
-			if (outVar) *outVar = 0;
+			std::string patternStr;
+			if (!readStringParam(sc, patternStr)) {
+				if (outVar) *outVar = 0;
+				setCond(false);
+				return true;
+			}
+			g_fnCollectParams(&sc.thread, 1);
+			int matchIndex = static_cast<int>(g_scriptParams[0]);
+			uint8_t patternBytes[512]{};
+			char patternMask[512]{};
+			size_t patLen = cleoParsePattern(patternStr, patternBytes, patternMask, sizeof(patternBytes));
+			uintptr_t hit = 0;
+			if (patLen > 0) {
+				hit = cleoFindPatternInLib("libGTASA.so", patternBytes, patternMask, matchIndex);
+			}
+			if (outVar) *outVar = hit ? registerHandle(reinterpret_cast<void*>(hit), 0, false) : 0;
+			setCond(hit != 0);
 			return true;
 		}
 		case 0x0DDB: { // GET_GAME_VER_EX
@@ -309,10 +383,18 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			if (outVar) *outVar = (it != g_mutexVars.end()) ? it->second : 0;
 			return true;
 		}
-		case 0x0DDE: { // CALL_FUNCTION (consume varargs safely without crashing)
+		case 0x0DDE: { // CALL_FUNCTION (addr, add_ib, ['i'|'f'|'ref'|'resi'|'resf' val]... 0x00)
 			g_fnCollectParams(&sc.thread, 2);
+			uint32_t addrVal = g_scriptParams[0];
+			bool addIb = g_scriptParams[1] != 0;
+			void* funcPtr = resolveScriptAddr(addrVal, addIb, nullptr);
+			CleoCallArg cargs[32]{};
+			int argCount = 0;
+			uint32_t* resPtr = nullptr;
+			bool resIsFloat = false;
+			int iterGuard = 0;
 			uint8_t* end = sc.code.data() + sc.code.size();
-			while (sc.thread.m_pPCPointer < end) {
+			while (sc.thread.m_pPCPointer < end && iterGuard < 40) {
 				if (*sc.thread.m_pPCPointer == 0) {
 					sc.thread.m_pPCPointer++;
 					break;
@@ -322,12 +404,32 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 				tag = toLowerAscii(tag);
 				if (tag == "i" || tag == "f") {
 					g_fnCollectParams(&sc.thread, 1);
+					if (argCount < 32) {
+						cargs[argCount].isFloat = (tag == "f");
+						cargs[argCount].value = g_scriptParams[0];
+						++argCount;
+					}
 				} else if (tag == "ref" || tag == "resi" || tag == "resf") {
 					uint32_t* v = g_fnGetVarPtr(&sc.thread, 0);
-					if ((tag == "resi" || tag == "resf") && v) *v = 0;
+					if (tag == "ref") {
+						if (argCount < 32) {
+							cargs[argCount].isFloat = false;
+							cargs[argCount].value = reinterpret_cast<uintptr_t>(v);
+							++argCount;
+						}
+					} else {
+						resPtr = v;
+						resIsFloat = (tag == "resf");
+					}
 				} else {
 					break;
 				}
+				++iterGuard;
+			}
+			if (funcPtr) {
+				uint32_t floatRet = 0;
+				uintptr_t ret = cleoCallFunction(reinterpret_cast<uintptr_t>(funcPtr), cargs, argCount, &floatRet);
+				if (resPtr) *resPtr = resIsFloat ? floatRet : static_cast<uint32_t>(ret);
 			}
 			return true;
 		}
@@ -506,6 +608,63 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 		}
 
 		// -------- Popular PC CLEO4 Opcodes --------
+		case 0x0A8C: { // WRITE_MEMORY(address, size, value, vp)
+			g_fnCollectParams(&sc.thread, 4);
+			uint32_t addr = g_scriptParams[0];
+			uint32_t size = g_scriptParams[1];
+			uint32_t val = g_scriptParams[2];
+			bool vp = g_scriptParams[3] != 0;
+			if (addr == 0 || size == 0) return true;
+			size_t bufSize = 0;
+			void* ptr = resolveScriptAddr(addr, false, &bufSize);
+			if (!ptr || reinterpret_cast<uintptr_t>(ptr) < 0x1000) return true;
+			if (cleoIsOwnedMemory(ptr, std::min<size_t>(size, 4))) {
+				// CLEO-owned allocation: never write past its end.
+				if (bufSize > 0 && size > bufSize) size = static_cast<uint32_t>(bufSize);
+				if (size <= 4) {
+					memcpy(ptr, &val, size);
+				} else {
+					memset(ptr, static_cast<int>(val & 0xFF), size);
+				}
+				__builtin___clear_cache(static_cast<char*>(ptr), static_cast<char*>(ptr) + size);
+			} else if (cleoIsGameMemory(ptr)) {
+				// Game memory: only with virtual-protect (vp) requested.
+				if (!vp || !cleoUnprotectRange(reinterpret_cast<uintptr_t>(ptr), size)) return true;
+				if (size <= 4) {
+					memcpy(ptr, &val, size);
+				} else {
+					// libcleo: size > 4 means fill `size` bytes with the low byte.
+					size_t fill = std::min<size_t>(size, 1024 * 1024);
+					memset(ptr, static_cast<int>(val & 0xFF), fill);
+					size = static_cast<uint32_t>(fill);
+				}
+				__builtin___clear_cache(static_cast<char*>(ptr), static_cast<char*>(ptr) + size);
+			}
+			// Anything else (wild address): refuse silently, never fault the game.
+			return true;
+		}
+		case 0x0A8D: { // READ_MEMORY(address, size, vp) -> outVar
+			g_fnCollectParams(&sc.thread, 3);
+			uint32_t addr = g_scriptParams[0];
+			uint32_t size = g_scriptParams[1];
+			bool vp = g_scriptParams[2] != 0;
+			uint32_t* outVar = g_fnGetVarPtr(&sc.thread, 0);
+			if (outVar) {
+				*outVar = 0;
+				if (addr != 0 && size > 0 && size <= 4) {
+					uint32_t val = 0;
+					if (vp) {
+						size_t bufSize = 0;
+						void* ptr = resolveScriptAddr(addr, false, &bufSize);
+						if (ptr && reinterpret_cast<uintptr_t>(ptr) >= 0x1000) {
+							cleoUnprotectRange(reinterpret_cast<uintptr_t>(ptr), size);
+						}
+					}
+					if (cleoReadMemory(addr, false, &val, size)) *outVar = val;
+				}
+			}
+			return true;
+		}
 		case 0x0A8E: // int add
 		case 0x0A8F: // int sub
 		case 0x0A90: // int mul
@@ -592,6 +751,28 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			}
 			return true;
 		}
+		case 0x0A96: // GET_PED_POINTER(actor) -> outHandle
+		case 0x0A97: // GET_VEHICLE_POINTER(car) -> outHandle
+		case 0x0A98: { // GET_OBJECT_POINTER(obj) -> outHandle
+			g_fnCollectParams(&sc.thread, 1);
+			int32_t handle = static_cast<int32_t>(g_scriptParams[0]);
+			uint32_t* outVar = g_fnGetVarPtr(&sc.thread, 0);
+			void* entity = nullptr;
+			if (handle >= 0) {
+				if (op == 0x0A96) entity = GamePool_Ped_GetAt(handle);
+				else if (op == 0x0A97) entity = GamePool_Vehicle_GetAt(handle);
+				else entity = GamePool_Object_GetAt(handle);
+			}
+			if (outVar) *outVar = entity ? registerHandle(entity, 0, false) : 0;
+			return true;
+		}
+		case 0x0A9F: { // GET_THIS_SCRIPT_STRUCT -> outHandle
+			// NOTE: the handle points into g_scripts; it goes stale if the
+			// script list grows (0A92 stream) — re-fetch it after streaming.
+			uint32_t* outVar = g_fnGetVarPtr(&sc.thread, 0);
+			if (outVar) *outVar = registerHandle(&sc.thread, 0, false);
+			return true;
+		}
 		case 0x0AA0: { // GOSUB_IF_FALSE
 			uint8_t* target = nullptr;
 			if (readTargetLabelOffset(sc, target) && sc.thread.m_bCmpFlag == 0) {
@@ -606,6 +787,130 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			if (sc.thread.m_bCmpFlag == 0 && sc.thread.m_nStackDepth > 0) {
 				sc.thread.m_pPCPointer = sc.thread.m_pPCStack[--sc.thread.m_nStackDepth];
 			}
+			return true;
+		}
+		case 0x0AA2: { // LOAD_LIBRARY(libName) -> outLibHandle
+			std::string libName;
+			readStringParam(sc, libName);
+			uint32_t* outVar = g_fnGetVarPtr(&sc.thread, 0);
+			void* handle = nullptr;
+			if (!libName.empty()) {
+				handle = dlopen(libName.c_str(), RTLD_NOLOAD);
+				if (!handle) handle = dlopen(libName.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+			}
+			uint32_t libId = 0;
+			if (handle) {
+				libId = g_nextLibHandle++;
+				g_loadedLibs[libId] = handle;
+			}
+			if (outVar) *outVar = libId;
+			setCond(handle != nullptr);
+			return true;
+		}
+		case 0x0AA3: { // FREE_LIBRARY(libHandle)
+			g_fnCollectParams(&sc.thread, 1);
+			auto it = g_loadedLibs.find(g_scriptParams[0]);
+			if (it != g_loadedLibs.end() && it->second) {
+				dlclose(it->second);
+				g_loadedLibs.erase(it);
+			}
+			return true;
+		}
+		case 0x0AA4: { // GET_PROC_ADDR(symName, libHandle) -> outHandle
+			std::string symName;
+			readStringParam(sc, symName);
+			g_fnCollectParams(&sc.thread, 1);
+			uint32_t libId = g_scriptParams[0];
+			uint32_t* outVar = g_fnGetVarPtr(&sc.thread, 0);
+			void* addr = nullptr;
+			if (!symName.empty()) {
+				auto it = g_loadedLibs.find(libId);
+				if (it != g_loadedLibs.end() && it->second) {
+					addr = dlsym(it->second, symName.c_str());
+				}
+				if (!addr) addr = eng::lookup(symName.c_str());
+				if (!addr) addr = dlsym(RTLD_DEFAULT, symName.c_str());
+			}
+			if (outVar) *outVar = addr ? registerHandle(addr, 0, false) : 0;
+			return true;
+		}
+		case 0x0AA5: // CALL_FUNCTION(address, numParams, pop, args...)
+		case 0x0AA6: // CALL_METHOD(address, thisPtr, numParams, pop, args...)
+		case 0x0AA7: // CALL_FUNCTION_RETURN(address, numParams, pop, args...) -> outRet
+		case 0x0AA8: { // CALL_METHOD_RETURN(address, thisPtr, numParams, pop, args...) -> outRet
+			const bool isMethod = (op == 0x0AA6 || op == 0x0AA8);
+			const bool hasRet = (op == 0x0AA7 || op == 0x0AA8);
+			g_fnCollectParams(&sc.thread, isMethod ? 4 : 3);
+			uint32_t funcVal = g_scriptParams[0];
+			uint32_t thisVal = isMethod ? g_scriptParams[1] : 0;
+			int numParams = std::clamp<int>(static_cast<int>(g_scriptParams[isMethod ? 2 : 1]), 0, 32);
+			CleoCallArg cargs[32]{};
+			int argCount = 0;
+			if (isMethod) {
+				// 'this' is the first argument of a method call.
+				if (void* thisPtr = resolveScriptAddr(thisVal, false, nullptr)) {
+					cargs[argCount].isFloat = false;
+					cargs[argCount].value = reinterpret_cast<uintptr_t>(thisPtr);
+					++argCount;
+				} else {
+					cargs[argCount].isFloat = false;
+					cargs[argCount].value = thisVal;
+					++argCount;
+				}
+			}
+			for (int i = 0; i < numParams; ++i) {
+				g_fnCollectParams(&sc.thread, 1);
+				if (argCount < 32) {
+					cargs[argCount].isFloat = false;
+					cargs[argCount].value = g_scriptParams[0];
+					++argCount;
+				}
+			}
+			// CLEO emits a 0x00 terminator after the variadic args.
+			uint8_t* end = sc.code.data() + sc.code.size();
+			if (sc.thread.m_pPCPointer < end && *sc.thread.m_pPCPointer == 0) {
+				sc.thread.m_pPCPointer++;
+			}
+			uint32_t* outVar = hasRet ? g_fnGetVarPtr(&sc.thread, 0) : nullptr;
+			if (void* funcPtr = resolveScriptAddr(funcVal, false, nullptr)) {
+				uintptr_t ret = cleoCallFunction(reinterpret_cast<uintptr_t>(funcPtr), cargs, argCount, nullptr);
+				if (outVar) *outVar = static_cast<uint32_t>(ret);
+			} else if (outVar) {
+				*outVar = 0;
+			}
+			return true;
+		}
+		case 0x0AA9: { // IS_GAME_VERSION_ORIGINAL
+			setCond(true);
+			return true;
+		}
+		case 0x0AAA: { // GET_SCRIPT_STRUCT_NAMED(name) -> outHandle
+			std::string name;
+			readStringParam(sc, name);
+			uint32_t* outVar = g_fnGetVarPtr(&sc.thread, 0);
+			CleoScript* found = nullptr;
+			if (!name.empty()) {
+				std::string want = toLowerAscii(name);
+				for (auto& other : g_scripts) {
+					std::string base = other.fileName;
+					size_t dot = base.rfind('.');
+					if (dot != std::string::npos) base = base.substr(0, dot);
+					if (toLowerAscii(base) == want || toLowerAscii(other.displayName) == want ||
+					    toLowerAscii(other.thread.m_szScriptName) == want) {
+						found = &other;
+						break;
+					}
+				}
+			}
+			if (outVar) *outVar = found ? registerHandle(&found->thread, 0, false) : 0;
+			setCond(found != nullptr);
+			return true;
+		}
+		case 0x0AB0: { // IS_KEY_PRESSED(keycode)
+			g_fnCollectParams(&sc.thread, 1);
+			// No keyboard state is tracked by the launcher, so this is always
+			// false. Scripts that poll keys should use the touch zones instead.
+			setCond(false);
 			return true;
 		}
 		case 0x0AAB: { // FILE_EXISTS(path)
@@ -702,6 +1007,12 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 					s.thread.m_bActive = 0;
 				}
 			}
+			return true;
+		}
+		case 0x0AC7: { // GET_VAR_PTR(var) -> outHandle
+			uint32_t* targetVar = g_fnGetVarPtr(&sc.thread, 0);
+			uint32_t* outVar = g_fnGetVarPtr(&sc.thread, 0);
+			if (outVar) *outVar = targetVar ? registerHandle(targetVar, 0, false) : 0;
 			return true;
 		}
 		case 0x0AC8: { // ALLOCATE_MEMORY(size, outPtrHandle)
@@ -884,6 +1195,34 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 				memcpy(dstBuf, formatted.data(), copyLen);
 				dstBuf[copyLen] = '\0';
 			}
+			return true;
+		}
+		case 0x0AD4: { // SCAN_STRING(src, fmt, outParsed, outVars... 0x00)
+			std::string src, fmt;
+			readStringParam(sc, src);
+			readStringParam(sc, fmt);
+			uint32_t* nParsedPtr = g_fnGetVarPtr(&sc.thread, 0);
+			void* outVars[8]{};
+			int varCount = 0;
+			uint8_t* codeEnd = sc.code.data() + sc.code.size();
+			while (sc.thread.m_pPCPointer < codeEnd && *sc.thread.m_pPCPointer != 0 && varCount < 8) {
+				uint8_t* prevIp = sc.thread.m_pPCPointer;
+				outVars[varCount] = g_fnGetVarPtr(&sc.thread, 0);
+				if (sc.thread.m_pPCPointer == prevIp) break;
+				++varCount;
+			}
+			if (sc.thread.m_pPCPointer < codeEnd && *sc.thread.m_pPCPointer == 0) {
+				sc.thread.m_pPCPointer++;
+			}
+			int parsed = 0;
+			if (varCount > 0 && !src.empty() && !fmt.empty()) {
+				parsed = sscanf(src.c_str(), fmt.c_str(),
+				                outVars[0], outVars[1], outVars[2], outVars[3],
+				                outVars[4], outVars[5], outVars[6], outVars[7]);
+				if (parsed < 0) parsed = 0;
+			}
+			if (nParsedPtr) *nParsedPtr = static_cast<uint32_t>(parsed);
+			setCond(parsed > 0);
 			return true;
 		}
 		case 0x0ADF: { // ADD_DYNAMIC_GXT_ENTRY(key, text)

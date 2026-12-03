@@ -44,6 +44,11 @@ uint32_t g_nextHandle = kHandleBase;
 std::unordered_map<uint32_t, FILE*> g_openFiles;
 uint32_t g_nextFileHandle = 0x5F000001u;
 
+std::unordered_map<uint32_t, void*> g_loadedLibs;
+uint32_t g_nextLibHandle = 0x4C000001u;
+
+std::vector<std::string> g_pendingStreamScripts;
+
 uint32_t g_lastTickMs = 0;
 
 std::mutex g_touchMutex;
@@ -168,14 +173,50 @@ uint32_t registerHandle(void* ptr, size_t size, bool owned)
 	return h;
 }
 
+void* lookupPtrHandle(uint32_t v, size_t* outSize)
+{
+	auto it = g_ptrHandles.find(v);
+	if (it != g_ptrHandles.end()) {
+		if (outSize) *outSize = it->second.size;
+		return it->second.ptr;
+	}
+#if defined(__aarch64__)
+	// Pointer arithmetic on a handle: scripts often do `handle + fieldOffset`
+	// (e.g. read a struct field after 0A96/0DD1). The result is not an exact
+	// handle, so resolve it against the greatest registered handle below it.
+	// Exact handles are checked first above, so this only triggers for values
+	// that are not themselves handles; raw small integers can never match
+	// because handles live at 0x7E000001 and up.
+	uint32_t best = 0;
+	const PtrHandleEntry* bestEntry = nullptr;
+	for (const auto& kv : g_ptrHandles) {
+		if (kv.first <= v && kv.first > best) {
+			best = kv.first;
+			bestEntry = &kv.second;
+		}
+	}
+	if (bestEntry && bestEntry->ptr) {
+		const uint32_t off = v - best;
+		if (bestEntry->owned) {
+			if (bestEntry->size > 0 && off < bestEntry->size) {
+				if (outSize) *outSize = bestEntry->size - off;
+				return static_cast<uint8_t*>(bestEntry->ptr) + off;
+			}
+		} else if (off > 0 && off < 0x8000u) {
+			if (outSize) *outSize = 0;
+			return static_cast<uint8_t*>(bestEntry->ptr) + off;
+		}
+	}
+#endif
+	return nullptr;
+}
+
 void* resolveHandleOrAddr(uint32_t addr, bool addImageBase, size_t* outSize)
 {
 	if (outSize) *outSize = 0;
 	if (!addImageBase) {
-		auto it = g_ptrHandles.find(addr);
-		if (it != g_ptrHandles.end()) {
-			if (outSize) *outSize = it->second.size;
-			return it->second.ptr;
+		if (void* p = lookupPtrHandle(addr, outSize)) {
+			return p;
 		}
 	}
 	if (addImageBase) {
@@ -675,6 +716,38 @@ void CleoEngine::process()
 
 	uint32_t delta = (t >= g_lastTickMs) ? std::min<uint32_t>(t - g_lastTickMs, 250) : 0;
 	g_lastTickMs = t;
+
+	// Drain 0A92 stream requests: load files added to the cleo folder after
+	// boot and start them. Done here (not inside a script step) so appending
+	// to g_scripts cannot invalidate a reference held by the step loop.
+	if (!g_pendingStreamScripts.empty()) {
+		std::vector<std::string> pending;
+		pending.swap(g_pendingStreamScripts);
+		for (const auto& base : pending) {
+			bool already = false;
+			for (const auto& existing : g_scripts) {
+				if (toLowerAscii(existing.fileName) == toLowerAscii(base)) { already = true; break; }
+			}
+			if (already) continue;
+			std::string full = g_cleoDir + base;
+			struct stat st{};
+			if (stat(full.c_str(), &st) != 0 || S_ISDIR(st.st_mode) ||
+			    st.st_size < 2 || st.st_size > 8 * 1024 * 1024) {
+				continue;
+			}
+			std::ifstream in(full, std::ios::binary);
+			if (!in.is_open()) continue;
+			CleoScript ns{};
+			ns.fileName = base;
+			ns.displayName = makeDisplayName(base);
+			ns.code.resize(static_cast<size_t>(st.st_size));
+			in.read(reinterpret_cast<char*>(ns.code.data()), st.st_size);
+			ns.invokable = endsWithIgnoreCase(base, ".csi");
+			g_scripts.push_back(std::move(ns));
+			startOrRestartScript(g_scripts.back(), false, 0);
+			cleoLog("Streamed CLEO script '%s' (%zu bytes)", base.c_str(), g_scripts.back().code.size());
+		}
+	}
 
 	syncPlayerScriptGlobals();
 

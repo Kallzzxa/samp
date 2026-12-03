@@ -154,6 +154,17 @@ extern uint32_t g_nextHandle;
 extern std::unordered_map<uint32_t, FILE*> g_openFiles;
 extern uint32_t g_nextFileHandle;
 
+// Filenames requested via 0A92 (stream_custom_script) that were not loaded at
+// boot; drained by CleoEngine::process() (see g_pendingStartScriptIdx — the
+// vector must never be appended to while a script step holds a reference
+// into g_scripts).
+extern std::vector<std::string> g_pendingStreamScripts;
+
+// dlopen handles from 0AA2 (load_dynamic_library); only these may be closed
+// by 0AA3 or used by 0AA4, so a script can never dlclose the game itself.
+extern std::unordered_map<uint32_t, void*> g_loadedLibs;
+extern uint32_t g_nextLibHandle;
+
 extern uint32_t g_lastTickMs;
 
 extern std::mutex g_touchMutex;
@@ -200,6 +211,33 @@ int calcTouchZone(float x, float y, float w, float h);
 bool isZoneTouchedTimed(int zone, uint32_t minTimeMs);
 bool isAnyFingerDown();
 bool checkSlideDone(int fromZone, int toZone, uint32_t minMs, uint32_t maxMs);
+
+// Native call helpers (defined in CleoNativeCall.cpp)
+struct CleoCallArg {
+	bool isFloat = false; // false = integer/pointer (64-bit), true = float bits in low 32 of value
+	uint64_t value = 0;
+};
+
+// Calls a native game function (AAPCS64 / AAPCS32 softfp). Returns the integer
+// return value (x0/r0); if outFloatBits is non-null it also receives the float
+// return value bits (s0).
+uintptr_t cleoCallFunction(uintptr_t func, const CleoCallArg* args, int argCount, uint32_t* outFloatBits = nullptr);
+
+// Resolves a 32-bit script address value: registered handle, image-relative
+// offset (< 0x1000000), or (32-bit only) raw absolute address.
+void* resolveScriptAddr(uint32_t v, bool addBase, size_t* outSize = nullptr);
+
+// Exact handle lookup, plus (arm64 only) handle+small-offset for pointer
+// arithmetic on handles (e.g. struct field access after 0A96/0DD1).
+void* lookupPtrHandle(uint32_t v, size_t* outSize = nullptr);
+
+bool cleoUnprotectRange(uintptr_t addr, size_t len);
+uintptr_t cleoFindPatternInLib(const char* libName, const uint8_t* pattern, const char* mask, int matchIndex);
+size_t cleoParsePattern(const std::string& text, uint8_t* outBytes, char* outMask, size_t cap);
+bool cleoIsGameMemory(void* ptr);
+bool cleoIsOwnedMemory(void* ptr, size_t size);
+bool cleoReadMemory(uint32_t addrVal, bool addBase, void* out, size_t size);
+bool cleoWriteMemory(uint32_t addrVal, bool addBase, const void* data, size_t size, bool unprotect);
 
 // Opcode VM (defined in CleoOpcodes.cpp)
 bool readTargetLabelOffset(CleoScript& sc, uint8_t*& outTarget);
