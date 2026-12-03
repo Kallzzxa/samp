@@ -23,6 +23,9 @@ public:
 
 	void setColor(const ImColor& color) { m_color = color; }
 	void setColorFocused(const ImColor& color) { m_colorFocused = color; }
+	void setOutlineColor(const ImColor& color) { m_outlineColor = color; }
+	void setOutlineSize(float size) { m_outlineSize = size; }
+	void setPaddingScale(float scaleX, float scaleY) { m_padScaleX = scaleX; m_padScaleY = scaleY; }
 	void setCaptionColor(const ImColor& color) { m_label->setColor(color); }
 
 	virtual void performLayout() override;
@@ -41,4 +44,8 @@ private:
 
 	ImColor m_color;
 	ImColor m_colorFocused;
+	ImColor m_outlineColor;
+	float m_outlineSize = 1.0f;
+	float m_padScaleX = 1.0f;
+	float m_padScaleY = 0.5f;
 };

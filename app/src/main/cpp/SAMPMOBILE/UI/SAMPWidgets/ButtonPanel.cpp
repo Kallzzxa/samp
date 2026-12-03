@@ -37,10 +37,10 @@
  * Buttons keep their natural (caption) widths, laid out left to
  * right in one row. The old three-row key grid anchored to the
  * bottom-center is gone. */
-static constexpr float kPanelPosX = 5.0f;
-static constexpr float kPanelPosY = 150.0f;
+static constexpr float kPanelPosX = 4.0f;
+static constexpr float kPanelPosY = 152.0f;
 static constexpr float kRowHeight = 36.0f;
-static constexpr float kGap       = 4.0f;
+static constexpr float kGap       = 3.5f;
 
 ButtonPanel::ButtonPanel()
 {
@@ -48,7 +48,7 @@ ButtonPanel::ButtonPanel()
 	m_heldUD = 0;
 	memset(m_heldBKeys, 0, sizeof(m_heldBKeys));
 
-	const float fontSize = UISettings::fontSize() / 2.2f;
+	const float fontSize = UISettings::fontSize() / 2.15f;
 
 	m_open = new Button(">>", fontSize);
 	m_close = new Button("<<", fontSize);
@@ -63,6 +63,19 @@ ButtonPanel::ButtonPanel()
 	m_n = new Button("N", fontSize);
 	m_2 = new Button("2", fontSize);
 	m_f8 = new Button("F8", fontSize);
+
+	auto styleBtn = [](Button* b) {
+		if (!b) return;
+		b->setColor(ImColor(12, 12, 12, 200));
+		b->setColorFocused(ImColor(55, 55, 55, 225));
+		b->setOutlineColor(ImColor(115, 115, 115, 130));
+		b->setOutlineSize(1.0f);
+		b->setPaddingScale(0.60f, 0.45f);
+		b->setCaptionColor(ImColor(255, 255, 255, 255));
+	};
+	for (Button* b : {m_open, m_close, m_esc, m_tab, m_alt, m_spc, m_f, m_g, m_y, m_h, m_n, m_2, m_f8}) {
+		styleBtn(b);
+	}
 
 	/* ">>" shows the extra keys, "<<" hides them again */
 	m_open->setCallback([this]() { setOpened(true); });
@@ -163,13 +176,7 @@ ButtonPanel::ButtonPanel()
 	addChild(m_h);
 	addChild(m_n);
 	addChild(m_2);
-	if (Settings::showScreenshotBtn()) {
-		addChild(m_f8);
-	}
-	else {
-		delete m_f8;
-		m_f8 = nullptr;
-	}
+	addChild(m_f8);
 
 	/* start collapsed: only ">>" ESC TAB */
 	setOpened(false);

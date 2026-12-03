@@ -13,6 +13,8 @@ Button::Button(const std::string& caption, float font_size)
 
 	m_color = UISettings::buttonColor();
 	m_colorFocused = UISettings::buttonFocusedColor();
+	m_outlineColor = ImColor(0x55, 0x55, 0x55, 160);
+	m_outlineSize = 1.0f;
 }
 
 void Button::performLayout()
@@ -20,7 +22,7 @@ void Button::performLayout()
 	float padding = UISettings::padding();
 
 	m_label->performLayout();
-	this->setSize(m_label->size() + ImVec2(padding * 2, padding / 2 * 2));
+	this->setSize(m_label->size() + ImVec2(padding * 2.0f * m_padScaleX, padding * 2.0f * m_padScaleY));
 
 	m_label->setPosition((size() - m_label->size()) / 2);
 }
@@ -31,9 +33,11 @@ void Button::draw(ImGuiRenderer* renderer)
 			focused() ? m_colorFocused : m_color, true);
 
 	// Outline
-	renderer->drawRect(absolutePosition() + ImVec2(UISettings::outlineSize(), UISettings::outlineSize()),
-			(absolutePosition() + size()) - ImVec2(UISettings::outlineSize(), UISettings::outlineSize()),
-			ImColor(0x32, 0x91, 0xF5), false, UISettings::outlineSize());
+	if (m_outlineSize > 0.0f) {
+		renderer->drawRect(absolutePosition() + ImVec2(m_outlineSize, m_outlineSize),
+				(absolutePosition() + size()) - ImVec2(m_outlineSize, m_outlineSize),
+				m_outlineColor, false, m_outlineSize);
+	}
 
 	Widget::draw(renderer);
 }

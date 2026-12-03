@@ -3,6 +3,8 @@ package com.sampmobile.launcher.ui.adapter;
 import android.app.Activity;
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -20,6 +22,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -117,7 +120,10 @@ public class ServerAdapter extends RecyclerView.Adapter<ServerAdapter.ViewHolder
     private int mode = MODE_FAVORITES;
     private String selectedAddress = null;
     private String filterQuery = "";
+    private String lastFetchedQuery = "";
     private volatile int generation = 0;
+    private final Handler searchHandler = new Handler(Looper.getMainLooper());
+    private final Runnable searchRunnable = this::refresh;
     private OnServerSelectListener selectListener;
     private OnListLoadedListener listLoadedListener;
 
@@ -157,7 +163,9 @@ public class ServerAdapter extends RecyclerView.Adapter<ServerAdapter.ViewHolder
     }
 
     public void filter(String query) {
-        filterQuery = query == null ? "" : query.toLowerCase();
+        String nextQuery = query == null ? "" : query.trim().toLowerCase();
+        boolean queryChanged = !nextQuery.equals(filterQuery);
+        filterQuery = nextQuery;
         serverModel.clear();
         for (ServerModel s : allServers) {
             if (filterQuery.isEmpty()
@@ -168,6 +176,13 @@ public class ServerAdapter extends RecyclerView.Adapter<ServerAdapter.ViewHolder
             }
         }
         notifyDataSetChanged();
+
+        if (mode == MODE_INTERNET && queryChanged) {
+            searchHandler.removeCallbacks(searchRunnable);
+            if ((filterQuery.length() >= 2 || filterQuery.isEmpty()) && !filterQuery.equals(lastFetchedQuery)) {
+                searchHandler.postDelayed(searchRunnable, 350);
+            }
+        }
     }
 
     public boolean deleteSelected() {
@@ -306,6 +321,7 @@ public class ServerAdapter extends RecyclerView.Adapter<ServerAdapter.ViewHolder
     }
 
     public void shutdown() {
+        searchHandler.removeCallbacks(searchRunnable);
         ioExecutor.shutdownNow();
         queryPool.shutdownNow();
     }
@@ -379,28 +395,45 @@ public class ServerAdapter extends RecyclerView.Adapter<ServerAdapter.ViewHolder
     private List<ServerModel> loadInternet() {
         List<ServerModel> parsed = new ArrayList<>();
         try {
-            String jsonString = Utils.getStringOutputByURL("https://api.open.mp/servers");
-            JSONArray serversArray = new JSONArray(jsonString);
+            StringBuilder url = new StringBuilder("https://cod-yearly-bird.abasthan.app/api/servers?limit=");
+            url.append(INTERNET_LIMIT);
+            String q = filterQuery != null ? filterQuery.trim() : "";
+            lastFetchedQuery = q;
+            if (!q.isEmpty()) {
+                url.append("&q=").append(URLEncoder.encode(q, "UTF-8"));
+            }
+            String jsonString = Utils.getStringOutputByURL(url.toString());
+            JSONObject root = new JSONObject(jsonString);
+            JSONArray serversArray = root.optJSONArray("results");
+            if (serversArray == null) return parsed;
 
             int limit = Math.min(serversArray.length(), INTERNET_LIMIT);
             for (int i = 0; i < limit; i++) {
                 JSONObject serverJson = serversArray.getJSONObject(i);
-                String ip = serverJson.optString("ip", "");
-                String[] parts = ip.split(":");
-                if (parts.length < 2) continue;
-                String host = parts[0];
-                String port = parts[1];
+                String host = optStr(serverJson, "ip");
+                int portNum = serverJson.optInt("port", 7777);
+                if (host.isEmpty()) {
+                    String addr = optStr(serverJson, "address");
+                    String[] parts = addr.split(":");
+                    if (parts.length >= 2) {
+                        host = parts[0];
+                        portNum = parseIntSafe(parts[1]);
+                    }
+                }
+                if (host.isEmpty()) continue;
+                String port = String.valueOf(portNum > 0 ? portNum : 7777);
 
-                String hn = optStr(serverJson, "hn");
+                String hn = optStr(serverJson, "hostname");
                 ServerModel model = new ServerModel(
                         hn.isEmpty() ? host : hn,
                         host,
                         port,
-                        serverJson.optBoolean("pa", false) ? "1" : "0",
-                        emptyDash(optStr(serverJson, "gm")),
-                        String.valueOf(serverJson.optInt("pc", 0)),
-                        String.valueOf(serverJson.optInt("pm", 0)),
-                        emptyDash(optStr(serverJson, "la")));
+                        serverJson.optBoolean("passworded", false) ? "1" : "0",
+                        emptyDash(optStr(serverJson, "gamemode")),
+                        String.valueOf(serverJson.optInt("players", 0)),
+                        String.valueOf(serverJson.optInt("maxPlayers", 0)),
+                        emptyDash(optStr(serverJson, "language")));
+                model.server_website = optStr(serverJson, "weburl");
                 parsed.add(model);
             }
         } catch (Exception e) {

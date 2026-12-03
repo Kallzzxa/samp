@@ -1,6 +1,126 @@
 #include "CleoInternal.h"
+#include <unistd.h>
 
 namespace cleo_internal {
+
+static bool readIniKey(const std::string& path, const std::string& section, const std::string& key, std::string& outVal)
+{
+	std::ifstream in(path);
+	if (!in.is_open()) return false;
+	std::string line, curSec;
+	while (std::getline(in, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		size_t first = line.find_first_not_of(" \t");
+		if (first == std::string::npos) continue;
+		line = line.substr(first);
+		if (line[0] == ';' || line[0] == '#') continue;
+		if (line[0] == '[') {
+			size_t end = line.find(']');
+			if (end != std::string::npos) curSec = line.substr(1, end - 1);
+			continue;
+		}
+		if (strcasecmp(curSec.c_str(), section.c_str()) != 0) continue;
+		size_t eq = line.find('=');
+		if (eq == std::string::npos) continue;
+		std::string k = line.substr(0, eq);
+		size_t ke = k.find_last_not_of(" \t");
+		if (ke != std::string::npos) k.resize(ke + 1);
+		if (strcasecmp(k.c_str(), key.c_str()) == 0) {
+			std::string v = line.substr(eq + 1);
+			size_t vs = v.find_first_not_of(" \t");
+			outVal = (vs == std::string::npos) ? "" : v.substr(vs);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool writeIniKey(const std::string& path, const std::string& section, const std::string& key, const std::string& val)
+{
+	std::vector<std::string> lines;
+	{
+		std::ifstream in(path);
+		std::string line;
+		while (std::getline(in, line)) {
+			if (!line.empty() && line.back() == '\r') line.pop_back();
+			lines.push_back(line);
+		}
+	}
+	std::string curSec;
+	int secEndIdx = -1;
+	bool inTarget = false;
+	bool replaced = false;
+	for (size_t i = 0; i < lines.size(); ++i) {
+		size_t first = lines[i].find_first_not_of(" \t");
+		if (first == std::string::npos) continue;
+		std::string t = lines[i].substr(first);
+		if (t[0] == '[') {
+			if (inTarget) {
+				secEndIdx = static_cast<int>(i);
+				break;
+			}
+			size_t end = t.find(']');
+			if (end != std::string::npos) curSec = t.substr(1, end - 1);
+			inTarget = (strcasecmp(curSec.c_str(), section.c_str()) == 0);
+			continue;
+		}
+		if (inTarget && t[0] != ';' && t[0] != '#') {
+			size_t eq = t.find('=');
+			if (eq != std::string::npos) {
+				std::string k = t.substr(0, eq);
+				size_t ke = k.find_last_not_of(" \t");
+				if (ke != std::string::npos) k.resize(ke + 1);
+				if (strcasecmp(k.c_str(), key.c_str()) == 0) {
+					lines[i] = key + "=" + val;
+					replaced = true;
+					break;
+				}
+			}
+		}
+	}
+	if (!replaced) {
+		if (inTarget) {
+			if (secEndIdx >= 0) lines.insert(lines.begin() + secEndIdx, key + "=" + val);
+			else lines.push_back(key + "=" + val);
+		} else {
+			lines.push_back("[" + section + "]");
+			lines.push_back(key + "=" + val);
+		}
+	}
+	std::ofstream out(path, std::ios::trunc);
+	if (!out.is_open()) return false;
+	for (const auto& l : lines) out << l << "\n";
+	return true;
+}
+
+static bool writeStringDst(CleoScript& sc, const std::string& text)
+{
+	uint8_t* codeEnd = sc.code.data() + sc.code.size();
+	if (sc.thread.m_pPCPointer >= codeEnd) return false;
+	uint8_t t = *sc.thread.m_pPCPointer;
+	char* dst = nullptr;
+	size_t cap = 0;
+	if (t == sa::SCRIPT_PARAM_GLOBAL_SHORT_STRING_VARIABLE || t == sa::SCRIPT_PARAM_LOCAL_SHORT_STRING_VARIABLE) {
+		dst = reinterpret_cast<char*>(g_fnGetVarPtr(&sc.thread, 0));
+		cap = 8;
+	} else if (t == sa::SCRIPT_PARAM_GLOBAL_LONG_STRING_VARIABLE || t == sa::SCRIPT_PARAM_LOCAL_LONG_STRING_VARIABLE) {
+		dst = reinterpret_cast<char*>(g_fnGetVarPtr(&sc.thread, 0));
+		cap = 16;
+	} else {
+		g_fnCollectParams(&sc.thread, 1);
+		size_t bufSz = 0;
+		void* p = resolveHandleOrAddr(g_scriptParams[0], true, &bufSz);
+		if (p) {
+			dst = static_cast<char*>(p);
+			cap = (bufSz > 0) ? bufSz : 256;
+		}
+	}
+	if (!dst || cap == 0) return false;
+	std::string clipped = text.substr(0, cap > 1 ? cap - 1 : 0);
+	memset(dst, 0, cap);
+	memcpy(dst, clipped.data(), clipped.size());
+	return true;
+}
 
 bool readTargetLabelOffset(CleoScript& sc, uint8_t*& outTarget)
 {
@@ -1293,6 +1413,298 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 		}
 		case 0x0CB5: { // IS_ANY_FINGER_ONSCREEN
 			setCond(isAnyFingerDown());
+			return true;
+		}
+		// Bitwise & math opcodes (CLEO4)
+		case 0x0B10: { // AND(a, b, out)
+			g_fnCollectParams(&sc.thread, 2);
+			g_scriptParams[0] = g_scriptParams[0] & g_scriptParams[1];
+			g_fnStoreParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0B11: { // OR(a, b, out)
+			g_fnCollectParams(&sc.thread, 2);
+			g_scriptParams[0] = g_scriptParams[0] | g_scriptParams[1];
+			g_fnStoreParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0B12: { // XOR(a, b, out)
+			g_fnCollectParams(&sc.thread, 2);
+			g_scriptParams[0] = g_scriptParams[0] ^ g_scriptParams[1];
+			g_fnStoreParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0B13: { // NOT(a, out)
+			g_fnCollectParams(&sc.thread, 1);
+			g_scriptParams[0] = ~g_scriptParams[0];
+			g_fnStoreParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0B14: { // MOD(a, b, out)
+			g_fnCollectParams(&sc.thread, 2);
+			int32_t a = static_cast<int32_t>(g_scriptParams[0]);
+			int32_t b = static_cast<int32_t>(g_scriptParams[1]);
+			g_scriptParams[0] = (b != 0) ? static_cast<uint32_t>(a % b) : 0;
+			g_fnStoreParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0B15: { // SHR(a, b, out)
+			g_fnCollectParams(&sc.thread, 2);
+			g_scriptParams[0] = g_scriptParams[0] >> (g_scriptParams[1] & 31u);
+			g_fnStoreParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0B16: { // SHL(a, b, out)
+			g_fnCollectParams(&sc.thread, 2);
+			g_scriptParams[0] = g_scriptParams[0] << (g_scriptParams[1] & 31u);
+			g_fnStoreParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0B17: case 0x0B18: case 0x0B19:
+		case 0x0B1B: case 0x0B1C: case 0x0B1D: { // compound bitwise/mod
+			uint32_t* varPtr = g_fnGetVarPtr(&sc.thread, 0);
+			g_fnCollectParams(&sc.thread, 1);
+			uint32_t rhs = g_scriptParams[0];
+			if (varPtr) {
+				if (opcode == 0x0B17) *varPtr &= rhs;
+				else if (opcode == 0x0B18) *varPtr |= rhs;
+				else if (opcode == 0x0B19) *varPtr ^= rhs;
+				else if (opcode == 0x0B1B) *varPtr = (rhs != 0) ? static_cast<uint32_t>(static_cast<int32_t>(*varPtr) % static_cast<int32_t>(rhs)) : 0;
+				else if (opcode == 0x0B1C) *varPtr >>= (rhs & 31u);
+				else *varPtr <<= (rhs & 31u);
+			}
+			return true;
+		}
+		case 0x0B1A: { // var = ~var
+			uint32_t* varPtr = g_fnGetVarPtr(&sc.thread, 0);
+			if (varPtr) *varPtr = ~(*varPtr);
+			return true;
+		}
+		// Extended file & directory opcodes
+		case 0x0AD5: { // FILE_SEEK(handle, offset, origin)
+			g_fnCollectParams(&sc.thread, 3);
+			auto it = g_openFiles.find(g_scriptParams[0]);
+			bool ok = (it != g_openFiles.end() && it->second && fseek(it->second, static_cast<long>(static_cast<int32_t>(g_scriptParams[1])), static_cast<int>(g_scriptParams[2])) == 0);
+			setCond(ok);
+			return true;
+		}
+		case 0x0AD6: { // IS_END_OF_FILE_REACHED(handle)
+			g_fnCollectParams(&sc.thread, 1);
+			auto it = g_openFiles.find(g_scriptParams[0]);
+			bool eof = (it == g_openFiles.end() || !it->second || feof(it->second) != 0);
+			setCond(eof);
+			return true;
+		}
+		case 0x0AD7: { // READ_STRING_FROM_FILE(handle, outBuf, maxLen)
+			g_fnCollectParams(&sc.thread, 1);
+			uint32_t fh = g_scriptParams[0];
+			auto it = g_openFiles.find(fh);
+			std::string line;
+			bool ok = false;
+			if (it != g_openFiles.end() && it->second) {
+				char buf[512]{};
+				if (fgets(buf, sizeof(buf), it->second)) {
+					line = buf;
+					while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+					ok = true;
+				}
+			}
+			writeStringDst(sc, line);
+			g_fnCollectParams(&sc.thread, 1); // maxLen
+			setCond(ok);
+			return true;
+		}
+		case 0x0AD8: { // WRITE_STRING_TO_FILE(handle, str)
+			g_fnCollectParams(&sc.thread, 1);
+			uint32_t fh = g_scriptParams[0];
+			std::string s;
+			readStringParam(sc, s);
+			auto it = g_openFiles.find(fh);
+			bool ok = (it != g_openFiles.end() && it->second && fputs(s.c_str(), it->second) >= 0);
+			setCond(ok);
+			return true;
+		}
+		case 0x0AE9: { // CREATE_DIRECTORY(path)
+			std::string path;
+			readStringParam(sc, path);
+			std::string resolved = resolveScriptPath(path);
+			bool ok = !resolved.empty() && (mkdir(resolved.c_str(), 0755) == 0);
+			setCond(ok);
+			return true;
+		}
+		case 0x0B00: { // DELETE_FILE(path)
+			std::string path;
+			readStringParam(sc, path);
+			std::string resolved = resolveScriptPath(path);
+			setCond(!resolved.empty() && unlink(resolved.c_str()) == 0);
+			return true;
+		}
+		case 0x0B02: { // MOVE_FILE(src, dst)
+			std::string src, dst;
+			readStringParam(sc, src);
+			readStringParam(sc, dst);
+			std::string rs = resolveScriptPath(src), rd = resolveScriptPath(dst);
+			setCond(!rs.empty() && !rd.empty() && rename(rs.c_str(), rd.c_str()) == 0);
+			return true;
+		}
+		case 0x0B04: { // COPY_FILE(src, dst)
+			std::string src, dst;
+			readStringParam(sc, src);
+			readStringParam(sc, dst);
+			std::string rs = resolveScriptPath(src), rd = resolveScriptPath(dst);
+			bool ok = false;
+			if (!rs.empty() && !rd.empty()) {
+				std::ifstream in(rs, std::ios::binary);
+				std::ofstream out(rd, std::ios::binary | std::ios::trunc);
+				if (in.is_open() && out.is_open()) {
+					out << in.rdbuf();
+					ok = true;
+				}
+			}
+			setCond(ok);
+			return true;
+		}
+		// INI file opcodes (0x0AF0..0x0AF5)
+		case 0x0AF0: { // READ_INT_FROM_INI_FILE(path, section, key, outVal)
+			std::string path, sec, key, val;
+			readStringParam(sc, path);
+			readStringParam(sc, sec);
+			readStringParam(sc, key);
+			bool ok = readIniKey(resolveScriptPath(path), sec, key, val);
+			g_scriptParams[0] = ok ? static_cast<uint32_t>(atoi(val.c_str())) : 0;
+			g_fnStoreParams(&sc.thread, 1);
+			setCond(ok);
+			return true;
+		}
+		case 0x0AF1: { // WRITE_INT_TO_INI_FILE(val, path, section, key)
+			g_fnCollectParams(&sc.thread, 1);
+			int32_t v = static_cast<int32_t>(g_scriptParams[0]);
+			std::string path, sec, key;
+			readStringParam(sc, path);
+			readStringParam(sc, sec);
+			readStringParam(sc, key);
+			setCond(writeIniKey(resolveScriptPath(path), sec, key, std::to_string(v)));
+			return true;
+		}
+		case 0x0AF2: { // READ_FLOAT_FROM_INI_FILE(path, section, key, outVal)
+			std::string path, sec, key, val;
+			readStringParam(sc, path);
+			readStringParam(sc, sec);
+			readStringParam(sc, key);
+			bool ok = readIniKey(resolveScriptPath(path), sec, key, val);
+			float f = ok ? static_cast<float>(atof(val.c_str())) : 0.0f;
+			memcpy(&g_scriptParams[0], &f, 4);
+			g_fnStoreParams(&sc.thread, 1);
+			setCond(ok);
+			return true;
+		}
+		case 0x0AF3: { // WRITE_FLOAT_TO_INI_FILE(val, path, section, key)
+			g_fnCollectParams(&sc.thread, 1);
+			float f = 0.0f;
+			memcpy(&f, &g_scriptParams[0], 4);
+			std::string path, sec, key;
+			readStringParam(sc, path);
+			readStringParam(sc, sec);
+			readStringParam(sc, key);
+			char buf[64];
+			snprintf(buf, sizeof(buf), "%g", f);
+			setCond(writeIniKey(resolveScriptPath(path), sec, key, buf));
+			return true;
+		}
+		case 0x0AF4: { // READ_STRING_FROM_INI_FILE(path, section, key, outStr)
+			std::string path, sec, key, val;
+			readStringParam(sc, path);
+			readStringParam(sc, sec);
+			readStringParam(sc, key);
+			bool ok = readIniKey(resolveScriptPath(path), sec, key, val);
+			writeStringDst(sc, ok ? val : "");
+			setCond(ok);
+			return true;
+		}
+		case 0x0AF5: { // WRITE_STRING_TO_INI_FILE(str, path, section, key)
+			std::string val, path, sec, key;
+			readStringParam(sc, val);
+			readStringParam(sc, path);
+			readStringParam(sc, sec);
+			readStringParam(sc, key);
+			setCond(writeIniKey(resolveScriptPath(path), sec, key, val));
+			return true;
+		}
+		// Audio stream & helper stubs so CLEO scripts do not abort on unknown opcodes
+		case 0x0AAC: // LOAD_AUDIO_STREAM(path, outHandle)
+		case 0x0AC1: { // LOAD_3D_AUDIO_STREAM(path, outHandle)
+			std::string path;
+			readStringParam(sc, path);
+			g_scriptParams[0] = 0;
+			g_fnStoreParams(&sc.thread, 1);
+			setCond(false);
+			return true;
+		}
+		case 0x0AAD: // SET_AUDIO_STREAM_STATE(h, state)
+		case 0x0AC0: // SET_AUDIO_STREAM_LOOPED(h, loop)
+		case 0x0ABC: // SET_AUDIO_STREAM_VOLUME(h, vol)
+		case 0x0AC3: // SET_PLAY_3D_AUDIO_STREAM_AT_OBJECT(h, obj)
+		case 0x0AC4: // SET_PLAY_3D_AUDIO_STREAM_AT_CHAR(h, ped)
+		case 0x0AC5: { // SET_PLAY_3D_AUDIO_STREAM_AT_CAR(h, car)
+			g_fnCollectParams(&sc.thread, 2);
+			return true;
+		}
+		case 0x0AAE: { // REMOVE_AUDIO_STREAM(h)
+			g_fnCollectParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0AAF: // GET_AUDIO_STREAM_LENGTH(h, outLen)
+		case 0x0AB9: // GET_AUDIO_STREAM_STATE(h, outState)
+		case 0x0ABB: { // GET_AUDIO_STREAM_VOLUME(h, outVol)
+			g_fnCollectParams(&sc.thread, 1);
+			g_scriptParams[0] = 0;
+			g_fnStoreParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0AC2: { // SET_PLAY_3D_AUDIO_STREAM_AT_COORDS(h, x, y, z)
+			g_fnCollectParams(&sc.thread, 4);
+			return true;
+		}
+		case 0x0AB5: { // STORE_CLOSEST_ENTITIES(ped, outCar, outPed)
+			g_fnCollectParams(&sc.thread, 1);
+			g_scriptParams[0] = 0xFFFFFFFFu;
+			g_scriptParams[1] = 0xFFFFFFFFu;
+			g_fnStoreParams(&sc.thread, 2);
+			return true;
+		}
+		case 0x0AB6: { // GET_TARGET_BLIP_COORDS(outX, outY, outZ)
+			g_scriptParams[0] = 0;
+			g_scriptParams[1] = 0;
+			g_scriptParams[2] = 0;
+			g_fnStoreParams(&sc.thread, 3);
+			setCond(false);
+			return true;
+		}
+		case 0x0AB7: { // GET_CAR_NUMBER_OF_GEARS(car, outGears)
+			g_fnCollectParams(&sc.thread, 1);
+			g_scriptParams[0] = 5;
+			g_fnStoreParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0AB8: { // GET_CAR_CURRENT_GEAR(car, outGear)
+			g_fnCollectParams(&sc.thread, 1);
+			g_scriptParams[0] = 1;
+			g_fnStoreParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0ADC: { // TEST_CHEAT(str)
+			std::string s;
+			readStringParam(sc, s);
+			setCond(false);
+			return true;
+		}
+		case 0x0ADD: { // SPAWN_VEHICLE_BY_CHEATING(modelId)
+			g_fnCollectParams(&sc.thread, 1);
+			return true;
+		}
+		case 0x0DDF: { // GET_CLEO_VER(outVer)
+			g_scriptParams[0] = 0x04030000u;
+			g_fnStoreParams(&sc.thread, 1);
 			return true;
 		}
 		default:
